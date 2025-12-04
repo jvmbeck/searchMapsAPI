@@ -1,7 +1,15 @@
+import {
+  geocodeCity,
+  generateGrid,
+  getNearbyResultsForPoint,
+  dedupePlaces,
+  enrichPlacesWithDetails,
+  generateExcel,
+} from "./nearbySearchGrid.js";
+import { enrichWithDetails, getAllTextSearchResults } from "./textSearch.js";
 import express from "express";
-import fetch from "node-fetch";
-import ExcelJS from "exceljs";
 import dotenv from "dotenv";
+import ExcelJS from "exceljs";
 
 dotenv.config();
 
@@ -9,115 +17,100 @@ const app = express();
 const PORT = process.env.PORT || 3000;
 const API_KEY = process.env.GOOGLE_API_KEY;
 
-// ===== Helpers =====
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const chunk = (arr, size) => {
-  const out = [];
-  for (let i = 0; i < arr.length; i += size) out.push(arr.slice(i, i + size));
-  return out;
-};
+// ===== BUSCA POR ÁREA =====
+app.get("/gridSearch", async (req, res) => {
+  try {
+    const { city, grid = "5", max = "100" } = req.query;
 
-// Chama Text Search (página única, por query ou city)
-async function textSearch({ query, city, pagetoken }) {
-  const base = "https://maps.googleapis.com/maps/api/place/textsearch/json";
-  const q = pagetoken
-    ? `pagetoken=${encodeURIComponent(pagetoken)}`
-    : `query=${encodeURIComponent(`${query} ${city ?? ""}`.trim())}`;
-  const url = `${base}?${q}&key=${API_KEY}`;
+    if (!city) return res.status(400).send("City is required.");
 
-  const resp = await fetch(url);
-  const data = await resp.json();
-  if (data.status !== "OK" && data.status !== "ZERO_RESULTS") {
-    throw new Error(`TextSearch error: ${data.status}`);
-  }
-  return data;
-}
+    const gridSize = parseInt(grid, 10);
+    const maxResults = parseInt(max, 10);
 
-// Pagina automaticamente até acabar ou atingir maxResults
-async function getAllTextSearchResults({ query, city, maxResults = 200 }) {
-  let results = [];
-  let pagetoken = undefined;
+    // 1. Geocode city
+    const geo = await geocodeCity(city, API_KEY);
 
-  // Primeira página
-  let first = await textSearch({ query, city });
-  results.push(...(first.results || []));
-  pagetoken = first.next_page_token;
+    // 2. Generate grid points
+    const points = generateGrid(geo.viewport, gridSize);
 
-  // Demora ~2s para o token ficar válido
-  while (pagetoken && results.length < maxResults) {
-    await sleep(2000);
-    const page = await textSearch({ pagetoken });
-    results.push(...(page.results || []));
-    pagetoken = page.next_page_token;
-  }
+    let all = [];
 
-  // Limita ao máximo solicitado
-  if (results.length > maxResults) results = results.slice(0, maxResults);
-  return results;
-}
+    // 3. Query grid points **with early-stop**
+    for (const p of points) {
+      const results = await getNearbyResultsForPoint(p, API_KEY);
+      all.push(...results);
 
-// Detalhes (telefone/website). Usa field mask para reduzir custo.
-async function getPlaceDetails(placeId) {
-  const fields = [
-    "name",
-    "formatted_address",
-    "formatted_phone_number",
-    //"website",
-  ].join(",");
-  const url = `https://maps.googleapis.com/maps/api/place/details/json?place_id=${placeId}&fields=${fields}&key=${API_KEY}`;
+      // Stop as soon as we have enough
+      if (all.length >= maxResults * 2) {
+        // x2 = buffer to cover dedupe loss
+        break;
+      }
+    }
 
-  const resp = await fetch(url);
-  const data = await resp.json();
-  if (data.status !== "OK") {
-    // Retorna fallback básico se Details falhar
-    return {};
-  }
-  return data.result || {};
-}
+    // 4. Deduplicate
+    let unique = dedupePlaces(all);
 
-// Busca detalhes em paralelo com limite de concorrência
-async function enrichWithDetails(places, { concurrency = 10 }) {
-  const chunks = chunk(places, concurrency);
-  const out = [];
-  for (const group of chunks) {
-    const batch = await Promise.all(
-      group.map(async (p) => {
-        const d = await getPlaceDetails(p.place_id);
-        return {
-          name: d.name || p.name || "",
-          address: d.formatted_address || p.formatted_address || "",
-          phone: d.formatted_phone_number || "N/A",
-          //website: d.website || "N/A",
-        };
-      })
+    // 5. Slice down to the requested max
+    unique = unique.slice(0, maxResults);
+
+    // 6. Fetch place details only for the needed ones
+    const enriched = await enrichPlacesWithDetails(unique, API_KEY);
+
+    // 7. Generate Excel
+    const buffer = await generateExcel(enriched);
+
+    // 8. Send file
+    res.setHeader(
+      "Content-Type",
+      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
     );
-    out.push(...batch);
-  }
-  return out;
-}
+    res.setHeader(
+      "Content-Disposition",
+      `attachment; filename=empresas_${encodeURIComponent(city)}.xlsx`
+    );
 
-// ===== Rota principal =====
-app.get("/search", async (req, res) => {
+    res.send(buffer);
+  } catch (err) {
+    console.error(err);
+    res.status(500).send("Failed to retrieve city data.");
+  }
+});
+
+// ===== BUSCA POR SEGMENTO =====
+app.get("/textSearch", async (req, res) => {
   try {
     const { query, city, max } = req.query;
     if (!query) {
-      return res.status(400).send("Parâmetro 'query' é obrigatório. Ex: ?query=padaria&city=Porto Alegre&max=150");
+      return res
+        .status(400)
+        .send(
+          "Parâmetro 'query' é obrigatório. Ex: ?query=padaria&city=Porto Alegre&max=150"
+        );
     }
     const maxResults = Math.min(parseInt(max || "200", 10) || 200, 600); // trava de segurança
 
     // 1) Paginação de Text Search
-    const baseResults = await getAllTextSearchResults({ query, city, maxResults });
+    const baseResults = await getAllTextSearchResults({
+      query,
+      city,
+      maxResults,
+    });
     if (!baseResults.length) {
-      return res.status(404).send("Nenhuma empresa encontrada para os critérios informados.");
+      return res
+        .status(404)
+        .send("Nenhuma empresa encontrada para os critérios informados.");
     }
+
+    console.log("ETAPA 1: CERTO");
 
     // 2) Enriquecimento com Details (telefone/website) com concorrência controlada
     const detailed = await enrichWithDetails(baseResults, { concurrency: 10 });
+    console.log("ETAPA 2: CERTO");
 
     // 3) Excel de download (stream)
     const workbook = new ExcelJS.Workbook();
     const ws = workbook.addWorksheet("Empresas");
-
+    console.log("ETAPA 1: CERTO");
     ws.columns = [
       { header: "Nome", key: "name", width: 40 },
       { header: "Endereço", key: "address", width: 50 },
@@ -132,14 +125,20 @@ app.get("/search", async (req, res) => {
     );
     res.setHeader(
       "Content-Disposition",
-      `attachment; filename=empresas_${encodeURIComponent(query)}_${encodeURIComponent(city || "global")}.xlsx`
+      `attachment; filename=empresas_${encodeURIComponent(
+        query
+      )}_${encodeURIComponent(city || "global")}.xlsx`
     );
 
     await workbook.xlsx.write(res);
     res.end();
   } catch (err) {
     console.error(err);
-    res.status(500).send("Erro ao processar a busca. Verifique a chave, a API habilitada e os parâmetros.");
+    res
+      .status(500)
+      .send(
+        "Erro ao processar a busca. Verifique a chave, a API habilitada e os parâmetros."
+      );
   }
 });
 
